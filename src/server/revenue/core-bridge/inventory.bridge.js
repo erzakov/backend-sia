@@ -172,6 +172,51 @@ async function selectAll(table, columns, apply) {
  * - qtyReserved = sisa kuantitas SO berstatus CONFIRMED/PARTIALLY_DELIVERED yang belum dikirim.
  * @returns {Promise<Map<string, any>>}
  */
+const VERIFIED_HPP_STATUS = "Terverifikasi Audit";
+
+/**
+ * HPP per karton (minor units) terbaru yang sudah diverifikasi controller, per produk.
+ * Diambil dari perhitungan_hpp batch Produksi; produk tanpa HPP terverifikasi tidak
+ * dimasukkan sehingga pemanggil memakai HPP katalog sebagai cadangan.
+ * @returns {Promise<Map<number, number>>}
+ */
+export async function loadActualHppByProduct() {
+  if (!usesDatabaseInventory()) return new Map();
+  const [hppRows, approvalRows, batchRows, orderRows, planRows, bomRows] = await Promise.all([
+    selectAll("perhitungan_hpp", "id_hpp, id_batch, hpp_per_unit"),
+    selectAll("otorisasi_akuntansi", "id_hpp, status_persetujuan", (q) =>
+      q.eq("status_persetujuan", VERIFIED_HPP_STATUS),
+    ),
+    selectAll("batch_produksi", "id_batch, id_order"),
+    selectAll("production_order", "id_order, id_rencana"),
+    selectAll("rencana_produksi", "id_rencana, id_bom"),
+    selectAll("bom", "id_bom, id_products"),
+  ]);
+  const verifiedHppIds = new Set(approvalRows.map((r) => Number(r.id_hpp)));
+  const productByBom = new Map(bomRows.map((r) => [String(r.id_bom), Number(r.id_products)]));
+  const bomByPlan = new Map(planRows.map((r) => [String(r.id_rencana), String(r.id_bom)]));
+  const planByOrder = new Map(orderRows.map((r) => [String(r.id_order), String(r.id_rencana)]));
+  const orderByBatch = new Map(batchRows.map((r) => [Number(r.id_batch), String(r.id_order)]));
+
+  /** @type {Map<number, { idHpp: number, minor: number }>} */
+  const latest = new Map();
+  for (const row of hppRows) {
+    const idHpp = Number(row.id_hpp);
+    if (!verifiedHppIds.has(idHpp)) continue;
+    const perUnit = Number(row.hpp_per_unit);
+    if (!Number.isFinite(perUnit) || perUnit <= 0) continue;
+    const productId = productByBom.get(
+      String(bomByPlan.get(String(planByOrder.get(String(orderByBatch.get(Number(row.id_batch))))))),
+    );
+    if (productId === undefined || Number.isNaN(productId)) continue;
+    const current = latest.get(productId);
+    if (!current || idHpp > current.idHpp) {
+      latest.set(productId, { idHpp, minor: Math.round(perUnit * 100) });
+    }
+  }
+  return new Map([...latest].map(([productId, v]) => [productId, v.minor]));
+}
+
 async function loadDatabaseInventoryStore() {
   const [
     storageRows,
@@ -210,10 +255,12 @@ async function loadDatabaseInventoryStore() {
   const planByOrder = new Map(orderRows.map((r) => [String(r.id_order), String(r.id_rencana)]));
   const batchById = new Map(batchRows.map((r) => [Number(r.id_batch), r]));
 
+  const actualHpp = await loadActualHppByProduct();
   const store = new Map();
   for (const item of DEFAULT_STUB_PRODUCTS) {
     store.set(String(item.productId), {
       ...item,
+      unitCostMinor: actualHpp.get(Number(item.productId)) ?? item.unitCostMinor,
       qtyOnHand: 0,
       qtyReserved: 0,
       qtyHeld: 0,

@@ -12,7 +12,10 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { getRevenueProductById } from "../core-bridge/inventory.bridge.js";
+import {
+  getRevenueProductById,
+  loadActualHppByProduct,
+} from "../core-bridge/inventory.bridge.js";
 import { postJournal } from "../core-bridge/journal.bridge.js";
 import {
   fromMinorBigIntToSafeInt,
@@ -49,15 +52,26 @@ function isMissingCoreTableError(err) {
 /**
  * Menghitung total HPP (dalam IDR minor units) untuk kumpulan item produk berdasarkan katalog Ultra Jaya.
  * @param {Array<{ productId: number | string, quantity: number }>} items
+ * @param {Map<number, number>} [actualHppByProduct] HPP per karton (minor) dari Produksi
  * @returns {number}
  */
-export function computeItemsHppMinor(items) {
+async function loadActualHppByProductSafe() {
+  try {
+    return await loadActualHppByProduct();
+  } catch (err) {
+    console.warn("[revenue] HPP aktual Produksi tidak terbaca, memakai katalog:", err);
+    return new Map();
+  }
+}
+
+export function computeItemsHppMinor(items, actualHppByProduct = new Map()) {
   if (!Array.isArray(items) || items.length === 0) return 0;
   let totalBig = 0n;
   for (const item of items) {
     const product = getRevenueProductById(item.productId);
+    // HPP aktual terverifikasi dari Produksi; katalog hanya cadangan.
     const unitCostBig = toMinorBigInt(
-      product?.unitCostMinor ?? 0,
+      actualHppByProduct.get(Number(item.productId)) ?? product?.unitCostMinor ?? 0,
       "unitCostMinor",
     );
     const qtyBig = BigInt(Math.max(0, Math.trunc(Number(item.quantity ?? 0))));
@@ -73,14 +87,19 @@ const REVENUE_ACCOUNT_SPECS = Object.freeze({
     saldoNormal: "Debit",
     keywords: ["kas dan bank", "kas & bank", "kas besar", "kas"],
   },
+  // Kode akun mengikuti COA tunggal di public.akun. 1102 adalah Persediaan Bahan
+  // Baku dan 5101 Biaya TKL, jadi Piutang Usaha dan HPP memakai kode sendiri.
   PIUTANG_USAHA: {
-    kode: "1102",
+    kode: "1106",
+    grupKode: "1",
     nama: "Piutang Usaha",
     saldoNormal: "Debit",
     keywords: ["piutang usaha", "piutang dagang"],
   },
   PERSEDIAAN_BARANG_JADI: {
-    kode: "1105",
+    // Sama dengan siklus Produksi; 1105 hanya tersisa untuk jurnal lama.
+    kode: "1104",
+    grupKode: "1",
     nama: "Persediaan Barang Jadi",
     saldoNormal: "Debit",
     keywords: ["persediaan barang jadi", "persediaan produk jadi"],
@@ -98,7 +117,8 @@ const REVENUE_ACCOUNT_SPECS = Object.freeze({
     keywords: ["pendapatan penjualan", "penjualan bersih", "penjualan"],
   },
   BEBAN_POKOK_PENJUALAN: {
-    kode: "5101",
+    kode: "5105",
+    grupKode: "5",
     nama: "Beban Pokok Penjualan (HPP)",
     saldoNormal: "Debit",
     keywords: [
@@ -174,12 +194,22 @@ async function resolveOrEnsureRevenueAccounts(supabase) {
       fallbackGroupId = await ensureDefaultGrupAkunId(supabase);
     }
 
+    let grupAkunId = fallbackGroupId;
+    if (spec.grupKode) {
+      const { data: grup } = await supabase
+        .from("grup_akun")
+        .select("grup_akun_id")
+        .eq("grup_akun_kode", spec.grupKode)
+        .maybeSingle();
+      if (grup?.grup_akun_id) grupAkunId = Number(grup.grup_akun_id);
+    }
+
     const { data: inserted, error: insertErr } = await supabase
       .from("akun")
       .insert({
         akun_kode: spec.kode,
         akun_nama: spec.nama,
-        grup_akun_id: fallbackGroupId,
+        grup_akun_id: grupAkunId,
         saldo_normal: spec.saldoNormal,
       })
       .select("akun_id, akun_kode, akun_nama, grup_akun_id, saldo_normal")
@@ -451,7 +481,7 @@ export async function syncCashSaleOrderToCoreJournal(soDto, context = {}) {
     return null;
   }
 
-  const hppMinor = computeItemsHppMinor(soDto.items ?? []);
+  const hppMinor = computeItemsHppMinor(soDto.items ?? [], await loadActualHppByProductSafe());
   const linesMinor = [
     {
       accountKey: "KAS",
@@ -501,7 +531,7 @@ export async function syncCashSaleOrderToCoreJournal(soDto, context = {}) {
  * Membangun payload kanonik untuk tabel `transaksi` dan `perhitungan_pajak` tanpa floating-point.
  * @param {Record<string, any>} invoiceDto
  */
-export function buildCoreTransactionAndTaxPayload(invoiceDto) {
+export function buildCoreTransactionAndTaxPayload(invoiceDto, actualHppByProduct = new Map()) {
   const dppKomersialMinor = invoiceDto.dppKomersial ?? invoiceDto.dpp;
   const dppNilaiLainMinor =
     invoiceDto.dppNilaiLain ?? Math.round((dppKomersialMinor * 11) / 12);
@@ -562,10 +592,10 @@ export function buildCoreTransactionAndTaxPayload(invoiceDto) {
     ),
   };
 
-  const hppMinor = computeItemsHppMinor(invoiceDto.items ?? []);
+  const hppMinor = computeItemsHppMinor(invoiceDto.items ?? [], actualHppByProduct);
   const journalLines = [
     {
-      accountCode: "1102-PIUTANG-USAHA",
+      accountCode: "1106-PIUTANG-USAHA",
       description: `Piutang Usaha ${invoiceDto.invoiceNumber}`,
       debitMinor: invoiceDto.grandTotal,
       creditMinor: 0,
@@ -593,13 +623,13 @@ export function buildCoreTransactionAndTaxPayload(invoiceDto) {
     ...(hppMinor > 0
       ? [
           {
-            accountCode: "5101-BEBAN-POKOK-PENJUALAN",
+            accountCode: "5105-BEBAN-POKOK-PENJUALAN",
             description: `Beban Pokok Penjualan (HPP) ${invoiceDto.invoiceNumber}`,
             debitMinor: hppMinor,
             creditMinor: 0,
           },
           {
-            accountCode: "1105-PERSEDIAAN-BARANG-JADI",
+            accountCode: "1104-PERSEDIAAN-BARANG-JADI",
             description: `Persediaan Barang Jadi ${invoiceDto.invoiceNumber}`,
             debitMinor: 0,
             creditMinor: hppMinor,
@@ -637,7 +667,8 @@ export async function syncInvoiceToCoreTransaction(invoiceDto, context = {}) {
     };
   }
 
-  const structuredPayload = buildCoreTransactionAndTaxPayload(invoiceDto);
+  const actualHppByProduct = await loadActualHppByProductSafe();
+  const structuredPayload = buildCoreTransactionAndTaxPayload(invoiceDto, actualHppByProduct);
 
   // Posting jurnal GL double-entry ke journal.bridge.js bila mode stub aktif & nilai > 0
   let stubJournalId = null;
@@ -685,7 +716,7 @@ export async function syncInvoiceToCoreTransaction(invoiceDto, context = {}) {
         }
       }
 
-      const hppMinor = computeItemsHppMinor(invoiceDto.items ?? []);
+      const hppMinor = computeItemsHppMinor(invoiceDto.items ?? [], actualHppByProduct);
       const receivableOrCashKey = isCashSale ? "KAS" : "PIUTANG_USAHA";
       const jenisSumber = isCashSale ? "PENJUALAN_TUNAI" : "PENJUALAN_KREDIT";
       const sumberId = isCashSale
@@ -930,7 +961,7 @@ export async function syncCashReceiptToCoreTransaction(
       creditMinor: 0,
     },
     {
-      accountCode: "1102-PIUTANG-USAHA",
+      accountCode: "1106-PIUTANG-USAHA",
       description: `Pelunasan Piutang Usaha ${receiptDto.receiptNumber}`,
       debitMinor: 0,
       creditMinor: receiptDto.totalAmount,

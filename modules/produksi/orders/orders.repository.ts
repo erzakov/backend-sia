@@ -125,3 +125,33 @@ export async function releaseAtomically(id: string) {
 
   return data;
 }
+/**
+ * Kurangi stok bahan dengan compare-and-set: hanya berhasil bila stok belum
+ * berubah sejak dibaca, sehingga dua proses bersamaan tidak saling menimpa.
+ */
+export async function deductMaterialStock(
+  bahanId: number,
+  expectedStock: number,
+  nextStock: number,
+): Promise<boolean> {
+  const { data, error } = await supabaseAdmin
+    .from("bahan")
+    .update({ stok_saat_ini: nextStock })
+    .eq("bahan_id", bahanId)
+    .eq("stok_saat_ini", expectedStock)
+    .select("bahan_id");
+
+  if (error) throw error;
+  return Array.isArray(data) && data.length > 0;
+}
+
+export async function findMaterialStock(bahanId: number): Promise<number | null> {
+  const { data, error } = await supabaseAdmin
+    .from("bahan")
+    .select("stok_saat_ini")
+    .eq("bahan_id", bahanId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data ? Number(data.stok_saat_ini ?? 0) : null;
+}
